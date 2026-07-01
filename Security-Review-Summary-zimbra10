@@ -1,0 +1,347 @@
+Security Review Summary
+I reviewed the repository as a build/install/packaging codebase, with special attention to authentication/authorization, injection, XML parsing, filesystem handling, and privilege transitions. I did not modify files, so I did not commit or create a PR.
+
+Findings
+1. High — Shell command injection through root/zimbra command wrappers
+Affected files
+
+rpmconf/Install/zmsetup.pl
+
+rpmconf/Patch/bin/zmpatch.pl
+
+rpmconf/Install/Util/modules/postinstall.sh
+
+Code explanation
+
+zmsetup.pl defines runAsRoot, runAsZimbra, and runAsZimbraWithOutput helpers that execute a single shell string via system(...). The command is interpolated into the shell without argv-style separation or shell escaping. 
+
+The same pattern exists in zmpatch.pl, where runAsZimbra builds su - zimbra -c "$cmd" as one string. 
+
+Several call sites pass installation/configuration values directly into these wrappers. For example, postinstall.sh interpolates values such as HOSTNAME, LDAPHOST, LDAP passwords, domain names, admin account names, admin passwords, SNMP destinations, and TLS mode directly into commands passed to runAsZimbra. 
+
+zmsetup.pl also builds zmprov command fragments by appending single-quoted values but does not escape embedded single quotes or other shell metacharacters before passing the final string to runAsZimbra. 
+
+Exploitation scenario
+
+An attacker who can influence installer answers, config files, localconfig values, host/domain names, or patch metadata could inject shell syntax. Examples include values containing ', ", ;, $(...), backticks, or redirection operators. Because many scripts are run during installation/upgrade and some commands execute as root or through su - zimbra, this can become local privilege escalation or arbitrary code execution as zimbra/root.
+
+A representative risk is a crafted domain/admin input used in:
+
+runAsZimbra "zmprov ca $CREATEADMIN $CREATEADMINPASS zimbraIsAdminAccount TRUE"
+If either variable contains shell metacharacters, it can break out of the intended zmprov invocation. 
+
+Suggested fix
+
+Replace string-form system("$cmd") with list-form system($program, @args) wherever possible.
+
+Avoid su - zimbra -c "$cmd" with interpolated command strings. Use a small wrapper that accepts an argv array and invokes su safely, or use sudo -u zimbra -- program arg... if available.
+
+For unavoidable shell commands, use robust escaping such as Perl String::ShellQuote::shell_quote, but prefer argv-style execution.
+
+Validate installer/config inputs with strict allowlists:
+
+hostnames: RFC hostname pattern only
+
+ports: integer range
+
+domains/emails: strict domain/email validation
+
+config keys: fixed enum
+
+service names: fixed enum
+
+Ensure secrets and passwords are never interpolated into shell strings.
+
+2. High — Arbitrary code execution via eval of repository/config files
+Affected files
+
+build.pl
+
+nexus-prefetch.pl
+
+Code explanation
+
+build.pl implements EvalFile, which reads a file using a shell backtick command and executes its contents with Perl eval. 
+
+Later, when Nexus is enabled, it also reads and executes nexus-prefetch.pl through backtick + eval. 
+
+This means files such as repo/staging/build instruction files are treated as executable Perl, not data. The repository’s README describes these instruction files as configuration-like inputs for remotes, repos, and staging order, but the implementation executes them as Perl. 
+
+Exploitation scenario
+
+If an attacker can alter instructions/FOSS_repo_list.pl, instructions/FOSS_remote_list.pl, instructions/FOSS_staging_list.pl, config.build, or any file loaded through EvalFile, they can execute arbitrary Perl in the build user’s context. In CI or release infrastructure, that can expose signing credentials, Nexus credentials, SSH keys, build artifacts, or package repositories.
+
+This is especially sensitive because Nexus credentials are loaded into environment variables after the prefetch script is evaluated. 
+
+Suggested fix
+
+Replace executable Perl “config” files with a data-only format such as JSON, YAML with safe loading, TOML, or strict key/value parsing.
+
+If Perl syntax must remain for compatibility, load it in a constrained parser rather than eval.
+
+Do not read files through shell backticks; use lexical filehandles.
+
+Treat build instruction files as untrusted in CI and enforce code review/branch protection for them.
+
+Ensure secret-bearing CI jobs never run arbitrary code from untrusted branches.
+
+3. High — Command injection in license-key file handling
+Affected file
+
+rpmconf/Build/checkLicense.pl
+
+Code explanation
+
+checkLicense.pl validates interactively entered license keys with an alphanumeric-only regex, but if /opt/zimbra/conf/ZCSLicensekey already exists, the script reads it without validation. 
+
+The script also writes the entered key using shell-form system("echo \"$licensekey\" > $license_file"), and changes file permissions using shell-form system("chown zimbra:zimbra $file") and system("chmod 644 $file"). 
+
+Exploitation scenario
+
+If a local attacker can place or modify /opt/zimbra/conf/ZCSLicensekey, the value is not revalidated before later use in the script. Even if the immediate shown write path validates interactive input, the existing-file path bypasses validation. If the variable is used later in shell commands or propagated into other command/config contexts, this creates an injection route.
+
+The permission helper is also unsafe if ever called with a path containing shell metacharacters. While current call sites use a constant path, the helper itself is dangerous and likely to be reused.
+
+Suggested fix
+
+Validate the license key after every source, including files and LDAP.
+
+Replace qx(cat $license_file) with Perl file I/O.
+
+Replace system("echo ... > file") with lexical file writing.
+
+Replace shell-form chown/chmod with Perl built-ins or argv-style system("chown", "zimbra:zimbra", $file) and system("chmod", "0644", $file).
+
+Enforce owner/mode checks on /opt/zimbra/conf/ZCSLicensekey before trusting it.
+
+4. Medium — SQL injection in license tooling lookup functions
+Affected file
+
+rpmconf/LicenseTool/Zimbra/LicensingDB.pm
+
+Code explanation
+
+Some database operations correctly use placeholders via sqlExec. For example, putCustomer uses values (?). 
+
+However, lookup functions interpolate IDs directly into SQL strings:
+
+getCustomer builds select id, name from customer where id="$id". 
+
+getKey builds from sign_keys where id="$id". 
+
+The module already has a generic prepared-statement helper, sqlExec, but these paths do not use placeholders. 
+
+Exploitation scenario
+
+If CLI options or upstream code pass untrusted IDs into these functions, an attacker could inject SQL conditions or stacked statements depending on the DBI driver and database settings. Even if this tool is internal, license tooling often runs with elevated database access, so compromise could expose private signing keys, license records, or customer data.
+
+Suggested fix
+
+Replace interpolated lookups with placeholders:
+
+my $sth = $dbh->prepare('select id, name from customer where id = ?');
+$sth->execute($id);
+Enforce numeric-only validation for IDs before database access.
+
+Audit all selectrow_hashref($statement) and selectall_arrayref($statement) call sites for interpolation.
+
+5. Medium — LDAP injection in helper methods and validation scripts
+Affected files
+
+lib/Zimbra/LDAP.pm
+
+rpmconf/Build/zmValidateLdap.pl
+
+rpmconf/Build/checkService.pl
+
+Code explanation
+
+lib/Zimbra/LDAP.pm builds LDAP filters by direct interpolation:
+
+mail() uses "(mail=$mail)". 
+
+server() uses "(cn=$host)". 
+
+searchsingle() then passes the caller-provided filter straight to Net::LDAP->search. 
+
+zmValidateLdap.pl similarly builds an LDAP filter with cn=$ldap_master_host without escaping. 
+
+checkService.pl accepts a --service option and places it directly into an LDAP filter: "(zimbraServiceEnabled=$options{service})". 
+
+Exploitation scenario
+
+If an attacker controls a mail address, hostname, service value, or other filter component, they can inject LDAP filter syntax such as *)(|(objectClass=*)). This can alter query results, cause false positives/negatives in validation, bypass intended matching, or disclose unexpected entries through broader searches.
+
+For example, a crafted service value passed to checkService.pl --service could change the effective search filter. 
+
+Suggested fix
+
+Escape LDAP filter values with Net::LDAP::Util::escape_filter_value.
+
+Escape DN components with the appropriate DN escaping helper when constructing DNs.
+
+Add strict allowlists:
+
+service names: known service enum
+
+hostnames: hostname regex
+
+mail: validated email format
+
+Add unit tests with LDAP metacharacters: *, (, ), \, and NUL.
+
+6. Medium — Path traversal / arbitrary file copy in patch builder
+Affected file
+
+rpmconf/Patch/bin/zmpatch.pl
+
+Code explanation
+
+The patch builder reads targets and source file names from patch config and concatenates them into paths. For zimlets, it computes a destination directory from dirname($zref->{target}[0]), and copies $options{build_source}/$zimlet. 
+
+For regular files, it computes $fpath from dirname($target) and copies $options{build_source}/$file. 
+
+There is no canonicalization or check that the source remains under build_source or the destination remains under $options{build_target}/source/$patchName/$package.
+
+Exploitation scenario
+
+A malicious patch config could include paths like ../../../../etc/shadow or absolute paths. During patch build or deployment, this can copy unexpected local files into patch artifacts or write patch contents outside the expected staging tree. In a release/build system, this could leak secrets into artifacts or overwrite sensitive files if the script is run with sufficient privileges.
+
+Suggested fix
+
+Reject absolute paths and any path containing .. segments.
+
+Canonicalize source and destination with Cwd::realpath/File::Spec.
+
+Verify canonical paths have the expected prefix before reading or writing.
+
+Treat patch config as untrusted input and validate against a schema.
+
+7. Medium — Predictable /tmp symlink names enable local file clobber / log hijacking
+Affected files
+
+rpmconf/Install/zmsetup.pl
+
+rpmconf/Patch/bin/zmpatch.pl
+
+Code explanation
+
+zmsetup.pl creates a timestamped log file in /tmp, then unlinks /tmp/zmsetup.log and creates a symlink to the real log. 
+
+zmpatch.pl does the same with /tmp/zmpatch.log when no build source is provided. 
+
+The fixed symlink names in a world-writable directory create a raceable target and can expose logs or overwrite symlinks controlled by another local user.
+
+Exploitation scenario
+
+A local attacker can race or pre-create /tmp/zmsetup.log or /tmp/zmpatch.log. Depending on permissions and timing, they may redirect logs, cause denial of service, or trick privileged scripts/users into reading attacker-controlled content. If any later tool follows these symlinks while privileged, the impact can increase.
+
+Suggested fix
+
+Avoid fixed symlink names in /tmp.
+
+Use File::Temp/mktemp with safe permissions.
+
+Put logs under a root-owned or zimbra-owned directory such as /opt/zimbra/log with restrictive modes.
+
+If a compatibility symlink is required, create it in a protected directory or use atomic rename with ownership checks.
+
+8. Low/Medium — XML parsing lacks explicit entity-expansion hardening
+Affected file
+
+lib/Zimbra/SOAP/XmlElement.pm
+
+Code explanation
+
+XmlElement.pm parses XML using XML::Parser with namespace handling and custom handlers. 
+
+The parser handlers construct in-memory objects for every element and append character content directly. 
+
+I did not find a confirmed external entity resolver in this file, so this is not a confirmed classic file-reading XXE. However, the parser is not configured with explicit entity-expansion limits or defensive defaults in this wrapper. If untrusted XML reaches this parser, internal entity expansion or very large nested XML can become a denial-of-service vector.
+
+Exploitation scenario
+
+An attacker who can submit SOAP/XML payloads to a code path using this parser may be able to craft deeply nested XML or entity-heavy payloads that consume CPU/memory during parsing. If XML::Parser/external parser behavior changes or external entity handlers are added elsewhere, this could become a stronger XXE issue.
+
+Suggested fix
+
+Disable DTD/entity processing where supported.
+
+Reject XML containing <!DOCTYPE before parsing if DTDs are not needed.
+
+Enforce request-size, nesting-depth, and element-count limits.
+
+Consider a hardened XML parser configuration designed for untrusted input.
+
+9. Low/Medium — Sensitive values appear in command lines and logs
+Affected files
+
+rpmconf/Install/Util/modules/postinstall.sh
+
+rpmconf/Install/zmsetup.pl
+
+Code explanation
+
+postinstall.sh passes LDAP passwords and the admin password directly on command lines. 
+
+zmsetup.pl attempts to suppress logging for commands matching patterns such as ldappass, init, selected zmprov, and zmlicense, but this is heuristic and does not cover all command forms or all secrets. 
+
+Exploitation scenario
+
+Local users may observe secrets via process listings while commands execute, or secrets may land in logs if a command path is not matched by the suppression heuristic. Exposure of LDAP/admin credentials can lead to full administrative compromise of the Zimbra installation.
+
+Suggested fix
+
+Pass secrets through stdin, files with restrictive permissions, or dedicated secret mechanisms rather than argv.
+
+Avoid logging full command lines by default.
+
+Make the logging redaction positive/structured instead of regex-based.
+
+Add tests asserting that known secret variables are never printed or passed as process arguments.
+
+Areas reviewed with no confirmed finding
+Authentication bypass / authorization flaws
+This repository primarily contains build, install, packaging, LDAP helper, and license tooling code. I did not find a web authentication or authorization enforcement layer to review for direct auth bypass. The main privilege-related risks are local command injection, unsafe su - zimbra transitions, and secret exposure.
+
+Deserialization
+I did not identify unsafe deserialization through modules such as Storable, unsafe YAML loading, Java object deserialization, or similar patterns in the inspected code. The closest equivalent risk is Perl eval of configuration-like files, which is covered above as arbitrary code execution. 
+
+SSRF
+I did not find a confirmed server-side request forgery issue in runtime request-handling code. The build system does download artifacts, for example via wget for a hard-coded URL in build.pl, but I did not identify an externally reachable request path where an attacker controls the target URL. 
+
+File upload vulnerabilities
+I did not find application upload handlers in this repository. The relevant filesystem risks are patch artifact path traversal and unsafe temporary symlinks, covered above.
+
+Commands Used
+Testing / Review Commands
+
+✅ pwd && rg --files -g 'AGENTS.md' -g '!**/.git/**'
+
+✅ git status --short && find .. -name AGENTS.md -print
+
+✅ find . -maxdepth 2 -type f | sed 's#^./##' | head -200 && find . -maxdepth 2 -type d | sed 's#^./##' | head -100
+
+✅ rg -n "ARGV|ENV\\{|param\\(|GetOptions|shift|ARGV\\[|\\$\\w+\\s*=\\s*<STDIN>|readline|unlink|rmtree|mkpath|copy\\(|move\\(|rename\\(|symlink|File::Spec|realpath|abs_path" -g '!**/.git/**'
+
+✅ rg -n 'system\\(|exec\\(|qx\\(|qx\\{||open\s*\(|eval\s|XML::Parser|parse\(|prepare\(|execute\(|ldap|filter|zmlocalconfig|zmprov|zmcertmgr|su -|su\s' -g '!/.git/'`
+
+✅ nl -ba build.pl | sed -n '330,370p;1238,1265p;1128,1138p'
+
+✅ nl -ba rpmconf/Build/checkLicense.pl | sed -n '20,40p;125,145p'
+
+✅ nl -ba rpmconf/Patch/bin/zmpatch.pl | sed -n '38,85p;160,205p;390,405p;552,630p'
+
+✅ nl -ba rpmconf/Install/zmsetup.pl | sed -n '35,45p;5016,5060p;5180,5295p'
+
+✅ nl -ba rpmconf/Install/Util/modules/postinstall.sh | sed -n '45,90p;130,182p'
+
+✅ nl -ba rpmconf/Install/zmsetup.pl | sed -n '5290,5315p;5085,5118p;2740,2770p'
+
+✅ nl -ba rpmconf/Install/Util/modules/getconfig.sh | sed -n '45,75p;145,155p'
+
+✅ nl -ba lib/Zimbra/SOAP/XmlElement.pm | sed -n '80,105p;318,380p'
+
+✅ nl -ba lib/Zimbra/LDAP.pm | sed -n '182,215p;250,310p'
+
+✅ nl -ba rpmconf/LicenseTool/Zimbra/LicensingDB.pm | sed -n '40,100p;180,199p'
